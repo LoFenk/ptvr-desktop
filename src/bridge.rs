@@ -19,6 +19,7 @@ pub enum Task {
 pub struct Snapshot {
     pub status: Value,
     pub rows: Vec<Value>,
+    pub cameras: Vec<(String, String)>,
     pub notice: String,
     pub demo: bool,
 }
@@ -176,6 +177,7 @@ pub fn connect(
         let mut playback: Option<String> = None;
         let mut query = String::new();
         let mut note = String::new();
+        let mut cameras = Vec::new();
         while let Ok(work) = tasks.recv() {
             if matches!(work, Task::Exit) {
                 break;
@@ -203,6 +205,9 @@ pub fn connect(
                     }
                     Task::Run(args) => {
                         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+                        if refs == ["devices"] {
+                            cameras.clear();
+                        }
                         let res = cli.run(&refs)?;
                         if refs.starts_with(&["stream", "start"]) {
                             capture = res["id"].as_str().map(str::to_owned);
@@ -222,10 +227,24 @@ pub fn connect(
                             }
                         }
                         Some(if refs == ["devices"] {
-                            res["devices"]
-                                .as_str()
-                                .map(String::from)
-                                .unwrap_or_else(|| res.to_string())
+                            for input in res["video_inputs"].as_array().into_iter().flatten() {
+                                if let (Some(id), Some(name)) =
+                                    (input["id"].as_str(), input["name"].as_str())
+                                {
+                                    let label = if name.is_empty() || name == id {
+                                        id.to_owned()
+                                    } else {
+                                        format!("{name}  ({id})")
+                                    };
+                                    cameras.push((id.to_owned(), label));
+                                }
+                            }
+                            if cameras.is_empty() {
+                                "No cameras detected. Check camera access and FFmpeg, then refresh."
+                                    .into()
+                            } else {
+                                "Choose a camera. Capture starts when you go live.".into()
+                            }
                         } else if refs.get(1) == Some(&"allocate") {
                             format!(
                                 "Device total set to {} bytes. You have {} test bytes left.",
@@ -277,6 +296,7 @@ pub fn connect(
                 .send(Snapshot {
                     status,
                     rows,
+                    cameras: cameras.clone(),
                     notice: note.clone(),
                     demo: demo.is_some(),
                 })

@@ -4,17 +4,21 @@ One native Rust and egui application serves macOS, Windows and Linux. It delegat
 
 ## Run
 
-Build [ptvr-node](../ptvr-node/README.md) first. The packaged app places the CLI next to the desktop binary. During development you can set `PTVR_BIN` to the absolute path of a trusted release CLI and `PTVR_HOME` to a separate profile directory.
+Build [ptvr-node](https://github.com/LoFenk/ptvr-node) first. The packaged app places the CLI next to the desktop binary. During development you can set `PTVR_BIN` to the absolute path of a trusted release CLI and `PTVR_HOME` to a separate profile directory.
 
 ~~~sh
 cargo build --release --locked
 PTVR_BIN="$PWD/../ptvr-node/target/release/ptvr" ./target/release/ptvr-desktop
 ~~~
 
-Use an OpenGL-capable display on Linux with X11 or Wayland. FFmpeg with libx264 is required for the synthetic demo. The Mac build also checks Homebrew's default binary directories. The Panorama player opens in the default browser. VLC and FFplay are optional.
+Use an OpenGL-capable display on Linux with X11 or Wayland. Use an external FFmpeg with capture support for broadcasting and libx264 for the synthetic demo. The Mac build also checks Homebrew's default binary directories. The default browser plays flat 2D streams directly and uses WebGL 2 for panoramic video. VLC and FFplay are optional.
+
+## Quick laptop test
+
+On each laptop, choose **Set up LAN webcam** on the start screen. This enables network mode and the per-viewer trial grant. Select a local camera, leave the optional microphone empty, confirm the broadcast is public and choose **Go live**. The preset targets 720p30 at 3 Mbps and names the feed using the last six characters of your wallet ID. Open **Watch** to play a different laptop’s stream at the same time. If your network blocks discovery, copy the reachable address from **Network** into the other desktop’s **Peer address** field and click **Connect**.
 
 - **Watch** starts the disposable demo, searches peer announcements and launches playback with a maximum session spend. The demo's temporary publisher disappears when stopped.
-- **Broadcast** publishes a test pattern, camera or looped MP4. Confirm public visibility for each start. Choose a pre-stitched source. The input field accepts a local file path or camera ID from **List devices**.
+- **Broadcast** publishes a test pattern, camera or looped MP4. Confirm public visibility for each start. Select **2D flat** for a conventional source. Panoramic modes need pre-stitched video. **Refresh cameras** updates the list and clears the selection. If no cameras appear, check FFmpeg and device permissions. Use `ptvr devices` to check camera and optional microphone IDs.
 - **Relay** enables background service and sets the upload rate and monthly payload allowance. Idle time earns no bytes. A relay needs a route to the publisher and demand from viewers.
 - **Network** shows addresses and the local ID, sets a nickname, connects peers and allocates earnings to another device at one publisher. Match both IDs. A receiving headset displays its full ID in its menu.
 
