@@ -7,10 +7,12 @@ pub struct Smoke {
 }
 impl Smoke {
     pub fn new() -> Self {
+        let profile = std::env::var_os("PTVR_HOME").expect("use a new test profile");
         assert!(
-            std::env::var_os("PTVR_HOME").is_some()
-                && std::env::var_os("PTVR_TEST_OUTPUT").is_some()
+            !std::path::Path::new(&profile).exists(),
+            "use a new test profile"
         );
+        assert!(std::env::var_os("PTVR_TEST_OUTPUT").is_some());
         Self {
             step: 0,
             pending: false,
@@ -22,9 +24,11 @@ impl Smoke {
         ctx: &egui::Context,
         data: &Snapshot,
         tx: &mpsc::Sender<Task>,
-        tab: &mut usize,
+        controls: (&mut usize, &mut bool, &mut network::Network),
+        player: Option<&playback::Player>,
     ) {
-        if self.start.elapsed() > Duration::from_secs(35) {
+        let (tab, expanded, network) = controls;
+        if self.start.elapsed() > Duration::from_secs(55) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -61,24 +65,51 @@ impl Smoke {
             self.step += 1;
             match self.step {
                 1 => {
-                    tx.send(Task::Boot {
-                        lan: false,
-                        trial: true,
-                    })
-                    .unwrap();
-                    tx.send(Task::Demo(true)).unwrap();
+                    tx.send(Task::Demo).unwrap();
                 }
-                2..=4 => *tab = self.step - 1,
+                2 => {
+                    let id = data.rows[0]["id"].as_str().unwrap();
+                    tx.send(Task::watch(id, 0)).unwrap();
+                }
+                3..=5 => {
+                    if self.step == 3 {
+                        tx.send(Task::Run(vec!["close".into()])).unwrap();
+                    }
+                    *expanded = self.step == 4;
+                    *tab = match self.step {
+                        3 => 1,
+                        4 => 0,
+                        _ => 2,
+                    };
+                }
+                6 => {
+                    network.start(&data.status, tx);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(790., 580.)));
+                }
+                7 => {
+                    tx.send(Task::Run(vec!["node".into(), "stop".into()]))
+                        .unwrap();
+                }
+                8 => {
+                    tx.send(Task::Boot).unwrap();
+                }
                 _ => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         } else if !self.pending
+            && (self.step != 2 || player.is_some_and(|p| p.frame_number() >= 45))
+            && (self.step != 0 || data.status.is_object())
+            && (self.step != 6 || network.measured())
+            && (self.step != 7 || !data.status.is_object())
+            && (self.step != 8 || data.status.is_object())
+            && (self.step < 3 || player.is_none())
             && (self.step != 1
-                || data
-                    .rows
-                    .first()
-                    .is_some_and(|v| v["segments"].as_u64().unwrap_or_default() >= 3))
+                || (data.stills.len() == 3
+                    && data
+                        .rows
+                        .iter()
+                        .all(|v| v["segments"].as_u64().unwrap_or_default() >= 3)))
         {
             self.pending = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));

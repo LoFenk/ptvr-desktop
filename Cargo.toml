@@ -6,10 +6,21 @@ edition = "2024"
 [dependencies]
 eframe = { version="0.31.1", default-features=false, features=["default_fonts","glow","x11","wayland"] }
 serde_json = "1"
-tempfile = "3"
+tempfile = { version = "3", optional = true }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
+
+[build-dependencies]
+cc = "1"
 
 [features]
-ui-test = ["dep:png"]
+ui-test = ["dep:png", "dep:tempfile"]
+# Preserve the experimental allocation form outside normal desktop builds.
+device-transfers = []
+
+[dev-dependencies]
+tempfile = "3"
 
 [dependencies.png]
 version = "0.18"

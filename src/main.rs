@@ -1,8 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod bridge;
+mod network;
+mod playback;
 #[cfg(feature = "ui-test")]
 mod ui_test;
-use bridge::{Snapshot, Task};
+mod watch;
+use bridge::{Cameras, Snapshot, Task};
 use eframe::egui::{self, Color32 as C, RichText as Text, Ui, vec2};
 use std::{
     sync::mpsc,
@@ -52,14 +55,71 @@ fn field(ui: &mut Ui, label: &str, value: &mut String) -> bool {
     })
     .inner
 }
-fn loopback(addr: &str) -> bool {
-    addr.starts_with("/ip4/127.") || addr.starts_with("/ip6/::1/")
+fn mac_camera_selection(cameras: &[(String, String)], previous: &str) -> String {
+    // A refresh should preserve a user's explicit choice. Never switch to
+    // a different source automatically if the previous camera disappeared.
+    if !previous.is_empty() {
+        return cameras
+            .iter()
+            .find(|(id, _)| id == previous)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default();
+    }
+    let mut built_in = cameras.iter().filter(|(_, label)| {
+        matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "facetime hd camera"
+                | "facetime hd camera (built-in)"
+                | "facetime camera"
+                | "facetime camera (built-in)"
+                | "built-in isight"
+                | "macbook camera"
+                | "macbook air camera"
+                | "macbook pro camera"
+        )
+    });
+    match (built_in.next(), built_in.next()) {
+        (Some((id, _)), None) => id.clone(),
+        _ => String::new(),
+    }
+}
+fn add_format_args(args: &mut Vec<String>, source: usize, format: usize) {
+    if source == 1 {
+        // Never reuse the manual format of a test pattern or file on a camera.
+        args.push("--projection=auto".into());
+    } else {
+        args.push(format!(
+            "--projection={}",
+            ["360", "180", "180", "flat"][format]
+        ));
+        args.push(format!(
+            "--layout={}",
+            if format == 2 { "sbs-lr" } else { "mono" }
+        ));
+    }
+}
+
+fn broadcast_format(status: &serde_json::Value) -> Option<&'static str> {
+    match (
+        status["broadcast_projection"].as_u64()?,
+        status["broadcast_layout"].as_str()?,
+    ) {
+        (0, "mono") => Some("2D video"),
+        (180, "mono") => Some("180° video"),
+        (180, "sbs-lr") => Some("180° stereo video"),
+        (360, "mono") => Some("360° video"),
+        _ => None,
+    }
 }
 fn human(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{:.2} GB", bytes as f64 / 1e9)
-    } else {
+    } else if bytes >= 1_000_000 {
         format!("{:.1} MB", bytes as f64 / 1e6)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1e3)
+    } else {
+        format!("{bytes} B")
     }
 }
 struct App {
@@ -71,26 +131,30 @@ struct App {
     data: Snapshot,
     last: Instant,
     tab: usize,
-    lan: bool,
-    trial: bool,
-    webcam_setup: bool,
+    booting: bool,
+    relay_open: bool,
+    limits_dirty: bool,
+    broadcast_visited: bool,
+    starting_camera: bool,
     query: String,
-    address: String,
-    nick: String,
+    network: network::Network,
     title: String,
     desc: String,
     tags: String,
     source: usize,
+    cameras: Option<Cameras>,
     input: String,
     mic: String,
     format: usize,
     rate: u32,
     width: u32,
     confirmed: bool,
-    cap: u32,
     up: u32,
     monthly: u32,
-    player: usize,
+    player: Option<playback::Player>,
+    renderer: playback::Renderer,
+    opening: bool,
+    playback_error: Option<&'static str>,
     issuer: String,
     headset: String,
     total: u32,
@@ -98,6 +162,7 @@ struct App {
 }
 impl Drop for App {
     fn drop(&mut self) {
+        self.player = None;
         let _ = self.tx.send(Task::Exit);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -123,37 +188,43 @@ impl App {
         }
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
+        #[cfg(feature = "ui-test")]
+        let smoke = ui_test::Smoke::new();
         let (tx, rx, worker) = bridge::connect(cc.egui_ctx.clone(), None);
-        let _ = tx.send(Task::Refresh(String::new()));
+        let _ = tx.send(Task::Boot);
         Self {
             #[cfg(feature = "ui-test")]
-            smoke: ui_test::Smoke::new(),
+            smoke,
             tx,
             rx,
             worker: Some(worker),
             data: Default::default(),
             last: Instant::now(),
             tab: 0,
-            lan: false,
-            trial: false,
-            webcam_setup: false,
+            booting: true,
+            relay_open: false,
+            limits_dirty: false,
+            broadcast_visited: false,
+            starting_camera: false,
             query: String::new(),
-            address: String::new(),
-            nick: String::new(),
+            network: Default::default(),
             title: "My panorama".into(),
             desc: String::new(),
             tags: String::new(),
             source: 0,
+            cameras: Some(Vec::new()),
             input: String::new(),
             mic: String::new(),
             format: 0,
             rate: 8,
             width: 1920,
             confirmed: false,
-            cap: 500,
             up: 50,
             monthly: 500,
-            player: 0,
+            player: None,
+            renderer: Default::default(),
+            opening: false,
+            playback_error: None,
             issuer: String::new(),
             headset: String::new(),
             total: 50,
@@ -168,7 +239,6 @@ impl App {
     }
     fn camera_preset(&mut self) {
         self.source = 1;
-        self.format = 3;
         self.width = 1280;
         self.rate = 3;
         self.input.clear();
@@ -179,215 +249,68 @@ impl App {
             self.title = format!("Webcam {}", &wallet[wallet.len().saturating_sub(6)..]);
         }
     }
-    fn start(&mut self, ui: &mut Ui) {
-        ui.label(Text::new("Start a node").size(31.).strong());
-        hint(
-            ui,
-            "Your node finds public broadcasts, handles playback and tracks bandwidth.",
-        );
-        ui.add_space(10.);
-        if action(ui, "Set up LAN webcam", MINT) {
-            self.webcam_setup = true;
-            self.send(Task::Boot {
-                lan: true,
-                trial: true,
-            });
+    fn scan_cameras(&mut self) {
+        self.confirmed = false;
+        if self.cameras.take().is_some() {
+            self.send(Task::ScanCameras);
         }
-        hint(
-            ui,
-            "Use on a trusted network. Discovers peers on all interfaces and offers 1 GB of test credit per new viewer. Choose a camera before going live.",
-        );
-        ui.separator();
-        ui.strong("Custom setup");
-        ui.checkbox(&mut self.lan, "Discover and accept peers on the network");
-        hint(
-            ui,
-            if self.lan {
-                "Listens on all network interfaces. Use only on a trusted test network."
-            } else {
-                "Local only. Run the test broadcast on this computer."
-            },
-        );
-        ui.checkbox(
-            &mut self.trial,
-            "Offer 1 GB of starting test credit to each new viewer",
-        );
-        hint(
-            ui,
-            "Applies to your broadcasts on this node. Test balances have no monetary value.",
-        );
-        ui.add_space(10.);
-        if action(
-            ui,
-            if self.lan {
-                "Start network node"
-            } else {
-                "Start local node"
-            },
-            MINT,
-        ) {
-            self.webcam_setup = false;
-            self.tab = 0;
-            self.send(Task::Boot {
-                lan: self.lan,
-                trial: self.trial,
-            });
-        }
-        ui.add_space(18.);
-        ui.separator();
-        hint(
-            ui,
-            "The first start creates a local identity. Camera, microphone and relay stay off.",
-        );
     }
-    fn discover(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(Text::new("Live broadcasts").strong().size(26.));
-            if ui
-                .button(if self.data.demo {
-                    "End local demo"
-                } else {
-                    "Try local demo"
-                })
-                .clicked()
-            {
-                self.send(Task::Demo(!self.data.demo));
-            }
-        });
-        ui.add_space(4.);
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .margin(10)
-                .desired_width(f32::INFINITY)
-                .hint_text("Search by title, description, nickname or tag"),
-        );
-        if resp.changed() {
-            self.last = Instant::now() - Duration::from_millis(1750);
+    fn cameras_found(&mut self, cameras: Cameras) {
+        if self.source == 1 {
+            self.confirmed = false;
+            self.input = if cfg!(target_os = "macos") {
+                mac_camera_selection(&cameras, &self.input)
+            } else {
+                String::new()
+            };
         }
-        ui.horizontal_wrapped(|ui| {
-            hint(ui, "Player");
-            for (i, p) in ["Browser", "VLC", "FFplay"].into_iter().enumerate() {
-                ui.selectable_value(&mut self.player, i, p);
-            }
-            hint(ui, "Limit");
-            ui.add(
-                egui::DragValue::new(&mut self.cap)
-                    .range(1..=10000)
-                    .suffix(" MB"),
-            );
-        });
-        hint(
-            ui,
-            "The browser plays 2D and panoramic feeds. Each session spends up to the limit in test credits.",
-        );
-        ui.separator();
-        if self.data.rows.is_empty() {
-            ui.add_space(18.);
-            ui.label(
-                Text::new(if self.data.demo {
-                    "Waiting for the first fragments…"
-                } else {
-                    "No matching streams"
-                })
-                .strong()
-                .size(19.),
-            );
-            hint(
-                ui,
-                "Go live on another laptop. If it doesn't appear, connect by address in Network.",
-            );
-            if ui.button("Connect a peer").clicked() {
-                self.tab = 3;
-            }
+        self.cameras = Some(cameras);
+    }
+    fn stop_broadcast(&self) {
+        if let Some(id) = self.data.status["capture_id"].as_str() {
+            self.command(&["stream", "stop", "--capture", id]);
         }
-        let mut requested_tag = None;
-        for row in &self.data.rows {
-            let id = row["id"].as_str().unwrap_or_default();
-            let host = row["publisher"].as_str().unwrap_or_default();
-            let ready = row["segments"].as_u64().unwrap_or(0) >= 3;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    Text::new(if ready { "LIVE" } else { "BUFFERING" })
-                        .color(MINT)
-                        .strong(),
-                );
-                ui.label(
-                    Text::new(row["title"].as_str().unwrap_or(""))
-                        .size(20.)
-                        .strong(),
-                );
-                if row["projection"] == 0 {
-                    hint(ui, "2D");
-                } else {
-                    hint(
-                        ui,
-                        &format!(
-                            "{}°   {}",
-                            row["projection"],
-                            row["layout"].as_str().unwrap_or_default()
-                        ),
-                    );
-                }
-            });
-            hint(
-                ui,
-                &format!(
-                    "{}   /   …{}",
-                    row["nickname"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Publisher"),
-                    &host[host.len().saturating_sub(9)..]
-                ),
-            );
-            if let Some(d) = row["description"].as_str().filter(|v| !v.is_empty()) {
-                ui.label(d);
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(ready, egui::Button::new("Watch live"))
-                    .clicked()
-                {
-                    self.command(&[
-                        "watch",
-                        id,
-                        "--max-spend",
-                        &format!("{}MB", self.cap),
-                        "--yes",
-                        "--player",
-                        ["browser", "vlc", "ffplay"][self.player],
-                    ]);
-                }
-                if ui.button("Check balance").clicked() {
-                    self.command(&["wallet", "balance", "--publisher", host]);
-                }
-                for tag in row["tags"].as_array().into_iter().flatten() {
-                    if ui
-                        .link(format!("#{}", tag.as_str().unwrap_or_default()))
-                        .clicked()
-                    {
-                        requested_tag = tag.as_str().map(str::to_owned);
-                    }
-                }
-            });
-            ui.separator();
+    }
+    fn stop_player(&mut self) {
+        let player = self.player.take();
+        if let Some(session) = player
+            .as_ref()
+            .and_then(|p| p.session.as_deref())
+            .or_else(|| self.data.status["playback_id"].as_str())
+        {
+            self.command(&["close", "--session", session]);
         }
-        if let Some(tag) = requested_tag {
-            self.query = tag;
-            self.send(Task::Refresh(self.query.clone()));
+    }
+    fn show_player(&mut self, ui: &mut Ui) {
+        if self
+            .player
+            .as_mut()
+            .is_some_and(|p| p.ui(ui, &self.renderer))
+        {
+            self.stop_player();
         }
     }
     fn broadcast(&mut self, ui: &mut Ui) {
         ui.label(Text::new("Broadcast").strong().size(26.));
+        if self.starting_camera {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                hint(ui, "Checking camera… Allow camera access if prompted.");
+            });
+            return;
+        }
         if self.data.status["capture"] == true {
             if self.data.status["broadcast"].is_string() {
                 ui.colored_label(MINT, "Live to connected peers");
+                if let Some(format) = broadcast_format(&self.data.status) {
+                    hint(ui, format);
+                }
                 hint(ui, "Open Watch to see other laptops while you broadcast.");
             } else {
                 hint(ui, "Starting capture… Allow camera access if prompted.");
             }
             if action(ui, "Stop broadcast", LIVE) {
-                self.command(&["stream", "stop"]);
+                self.stop_broadcast();
             }
             return;
         }
@@ -399,35 +322,49 @@ impl App {
                     self.confirmed = false;
                     if i == 1 {
                         self.camera_preset();
-                        self.command(&["devices"]);
+                        self.scan_cameras();
                     }
                 }
             }
-            if self.source == 1 && ui.button("Refresh cameras").clicked() {
-                self.input.clear();
-                self.confirmed = false;
-                self.command(&["devices"]);
+            if self.source == 1 && self.cameras.is_some() && ui.button("Refresh cameras").clicked()
+            {
+                self.scan_cameras();
             }
         });
         if self.source == 1 {
-            if self.data.cameras.is_empty() {
+            let Some(cameras) = self.cameras.as_ref() else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    hint(ui, "Looking for cameras…");
+                });
+                return;
+            };
+            if cameras.is_empty() && cfg!(target_os = "macos") {
+                ui.strong("No camera found");
+                hint(
+                    ui,
+                    "Check camera access in System Settings → Privacy & Security → Camera, then click Refresh cameras.",
+                );
+                hint(
+                    ui,
+                    "If you launched from Terminal, check its camera access too. Camera detection requires FFmpeg.",
+                );
+                return;
+            }
+            if cameras.is_empty() {
                 if field(ui, "Camera ID", &mut self.input) {
                     self.confirmed = false;
                 }
                 hint(
                     ui,
-                    if cfg!(target_os = "macos") {
-                        "Enter the camera name or index from ptvr devices."
-                    } else if cfg!(windows) {
+                    if cfg!(windows) {
                         "Enter the exact camera name from ptvr devices."
                     } else {
                         "Enter the camera path, e.g. /dev/video0."
                     },
                 );
             } else {
-                let label = self
-                    .data
-                    .cameras
+                let label = cameras
                     .iter()
                     .find(|(id, _)| id == &self.input)
                     .map_or("Choose a camera on this computer", |(_, name)| {
@@ -437,7 +374,7 @@ impl App {
                     .width(ui.available_width())
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        for (id, name) in &self.data.cameras {
+                        for (id, name) in cameras {
                             if ui
                                 .selectable_value(&mut self.input, id.clone(), name)
                                 .changed()
@@ -451,42 +388,31 @@ impl App {
                 self.confirmed = false;
             }
             hint(ui, "Leave the microphone blank for video only.");
-            if self.data.status["addresses"]
-                .as_array()
-                .is_some_and(|addresses| addresses.iter().all(|a| a.as_str().is_some_and(loopback)))
-            {
-                hint(
-                    ui,
-                    "Local only. To reach another laptop, stop the node in Network and choose Set up LAN webcam.",
-                );
-            } else if self.data.status["test_credit"] == 0 {
-                hint(
-                    ui,
-                    "New viewers need credit. For testing, stop the node in Network and choose Set up LAN webcam.",
-                );
-            }
         }
         if self.source == 2 {
             field(ui, "File path", &mut self.input);
         }
-        ui.horizontal_wrapped(|ui| {
-            for (i, p) in ["360° mono", "180° mono", "180° stereo L/R", "2D flat"]
-                .iter()
-                .enumerate()
-            {
-                ui.selectable_value(&mut self.format, i, *p);
-            }
-        });
+        if self.source != 1 {
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in ["360° mono", "180° mono", "180° stereo L/R", "2D flat"]
+                    .iter()
+                    .enumerate()
+                {
+                    ui.selectable_value(&mut self.format, i, *p);
+                }
+            });
+        }
+        let mono_180 = self.source != 1 && self.format == 1;
         ui.horizontal_wrapped(|ui| {
             hint(ui, "Width");
             for w in [1280, 1920, 3840] {
-                ui.add_enabled_ui(w < 3840 || self.format != 1, |ui| {
+                ui.add_enabled_ui(w < 3840 || !mono_180, |ui| {
                     ui.selectable_value(&mut self.width, w, w.to_string());
                 });
             }
             ui.add(egui::Slider::new(&mut self.rate, 1..=20).suffix(" Mbps"));
         });
-        if self.format == 1 {
+        if mono_180 {
             self.width = self.width.min(1920);
         }
         field(ui, "Title", &mut self.title);
@@ -494,23 +420,24 @@ impl App {
         field(ui, "Tags", &mut self.tags);
         hint(
             ui,
-            if self.format == 3 {
+            if self.source == 1 {
+                "Separate tags with commas."
+            } else if self.format == 3 {
                 "2D preserves the image proportions. Separate tags with commas."
             } else {
                 "Use commas between tags. Choose an already stitched image in the selected format."
             },
         );
-        ui.checkbox(
-            &mut self.confirmed,
-            "I understand this feed will be public to connected peers.",
+        let source_ready = self.source == 0 || !self.input.trim().is_empty();
+        ui.add_enabled(
+            source_ready,
+            egui::Checkbox::new(
+                &mut self.confirmed,
+                "I understand this feed will be public to connected peers.",
+            ),
         );
         ui.add_enabled_ui(
-            self.confirmed
-                && !self.title.trim().is_empty()
-                && (self.source == 0 || !self.input.trim().is_empty())
-                && (self.source != 1
-                    || self.data.cameras.is_empty()
-                    || self.data.cameras.iter().any(|(id, _)| id == &self.input)),
+            self.confirmed && !self.title.trim().is_empty() && source_ready,
             |ui| {
                 if action(ui, "Go live", MINT) {
                     let mut a = vec![
@@ -521,14 +448,6 @@ impl App {
                     for (k, v) in [
                         ("--title", self.title.clone()),
                         ("--description", self.desc.clone()),
-                        (
-                            "--projection",
-                            ["360", "180", "180", "flat"][self.format].into(),
-                        ),
-                        (
-                            "--layout",
-                            if self.format == 2 { "sbs-lr" } else { "mono" }.into(),
-                        ),
                         ("--width", self.width.to_string()),
                         ("--mbps", self.rate.to_string()),
                     ] {
@@ -542,6 +461,7 @@ impl App {
                     {
                         a.push(format!("--tag={tag}"));
                     }
+                    add_format_args(&mut a, self.source, self.format);
                     if self.source == 0 {
                         a.push("--test-pattern".into())
                     } else if self.source == 2 {
@@ -553,76 +473,10 @@ impl App {
                         }
                     }
                     self.confirmed = false;
+                    self.starting_camera = self.source == 1;
                     self.send(Task::Run(a));
                 }
             },
-        );
-    }
-    fn relay(&mut self, ui: &mut Ui) {
-        ui.label(Text::new("Relay bandwidth").strong().size(26.));
-        let on = self.data.status["relay"] == true;
-        hint(
-            ui,
-            "Forward encrypted fragments when another viewer needs them. Idle time earns no credit.",
-        );
-        if action(
-            ui,
-            if on { "Pause relay" } else { "Enable relay" },
-            if on { LIVE } else { MINT },
-        ) {
-            self.command(&["relay", if on { "pause" } else { "resume" }]);
-        }
-        hint(
-            ui,
-            "An enabled relay keeps the node running after you close this window.",
-        );
-        ui.separator();
-        let s = &self.data.status;
-        for (key, label) in [
-            ("uploaded", "Media sent"),
-            ("downloaded", "Media requested"),
-            ("relayed", "Forwarded for other peers"),
-            ("cached", "In memory"),
-        ] {
-            ui.horizontal(|ui| {
-                ui.add_sized([220., 25.], egui::Label::new(label));
-                ui.strong(human(s[key].as_u64().unwrap_or_default()));
-            });
-        }
-        ui.separator();
-        hint(
-            ui,
-            &format!(
-                "Current limits    {} Mbps   /   {} monthly",
-                s["upload_bytes_per_second"].as_u64().unwrap_or(0) / 125000,
-                human(s["monthly_bytes"].as_u64().unwrap_or(0))
-            ),
-        );
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut self.up)
-                    .range(1..=10000)
-                    .suffix(" Mbps"),
-            );
-            ui.add(
-                egui::DragValue::new(&mut self.monthly)
-                    .range(1..=100000)
-                    .suffix(" GB"),
-            );
-            if ui.button("Apply limits").clicked() {
-                self.command(&[
-                    "relay",
-                    "limits",
-                    "--upload",
-                    &format!("{}Mbps", self.up),
-                    "--monthly",
-                    &format!("{}GB", self.monthly),
-                ]);
-            }
-        });
-        hint(
-            ui,
-            "Counts media payloads in both directions. Protocol overhead is extra. Changes apply until restart.",
         );
     }
     fn allocate(&mut self, ui: &mut Ui) {
@@ -705,68 +559,59 @@ impl App {
             }
         });
     }
-    fn network(&mut self, ui: &mut Ui) {
-        ui.label(Text::new("Network").strong().size(26.));
-        hint(
-            ui,
-            "To connect laptops manually, copy the address for your Wi-Fi or Ethernet network. Paste it in Peer address on the other laptop.",
-        );
-        for addr in self.data.status["addresses"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str())
-        {
-            ui.horizontal_wrapped(|ui| {
-                let label = if loopback(addr) {
-                    "Copy (this computer only)"
-                } else {
-                    "Copy"
-                };
-                if ui.button(label).clicked() {
-                    ui.ctx().copy_text(addr.into());
-                }
-                ui.monospace(addr);
-            });
-        }
-        field(ui, "Peer address", &mut self.address);
-        if ui.button("Connect").clicked() {
-            self.command(&["peers", "add", self.address.trim()]);
-        }
-        ui.separator();
-        ui.strong("Wallet");
-        ui.monospace(self.data.status["wallet"].as_str().unwrap_or(""));
-        hint(
-            ui,
-            &format!(
-                "Current nickname    {}",
-                self.data.status["nickname"].as_str().unwrap_or("")
-            ),
-        );
-        field(ui, "Nickname", &mut self.nick);
-        if ui.button("Save nickname").clicked() {
-            self.command(&["wallet", "nickname", &self.nick]);
-        }
-        hint(
-            ui,
-            "Name changes appear on your next broadcast. Test balances are held by each publisher.",
-        );
-        ui.collapsing("Send earnings to another device", |ui| self.allocate(ui));
-        ui.add_space(14.);
-        if action(ui, "Stop node", LIVE) {
-            self.command(&["node", "stop"]);
-        }
-    }
 }
 impl eframe::App for App {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.player = None;
+        if let Some(gl) = gl {
+            self.renderer.destroy(gl);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(data) = self.rx.try_recv() {
             self.data = data;
-            if self.webcam_setup && self.data.status.is_object() {
-                self.webcam_setup = false;
-                self.tab = 1;
-                self.camera_preset();
-                self.command(&["devices"]);
+            self.network.refresh(&self.data.status);
+            if self.data.capture_attempted {
+                self.starting_camera = false;
+            }
+            if self.data.watch_attempted {
+                self.opening = false;
+            }
+            if let Some(mut info) = self.data.playback.take() {
+                if info["title"].is_null()
+                    && let Some(row) = self.data.rows.iter().find(|r| r["id"] == info["id"])
+                {
+                    info["title"] = row["title"].clone();
+                }
+                self.player = Some(playback::Player::new(ctx, &info));
+                self.playback_error = None;
+                self.tab = 0;
+            } else if self.data.status.is_object()
+                && self.data.status["viewing"].is_null()
+                && self.player.take().is_some()
+                && self.tab == 0
+            {
+                self.playback_error =
+                    Some("Playback ended. Select a live broadcast to watch again.");
+            }
+            if let Some(cameras) = self.data.camera_scan.take() {
+                self.cameras_found(cameras);
+            }
+            if self.data.booted {
+                self.booting = false;
+            }
+            if !self.limits_dirty && self.data.status.is_object() {
+                self.up = (self.data.status["upload_bytes_per_second"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    / 125000)
+                    .clamp(1, 10000) as u32;
+                self.monthly = (self.data.status["monthly_bytes"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    / 1_000_000_000)
+                    .clamp(1, 100000) as u32;
             }
         }
         if self.last.elapsed() >= Duration::from_secs(2) {
@@ -778,28 +623,29 @@ impl eframe::App for App {
         if self.tab == 1 {
             // Exercise the camera form without querying or opening a device.
             self.camera_preset();
-            self.data.cameras = vec![("0".into(), "Test webcam".into())];
-            self.input = "0".into();
+            self.cameras_found(vec![
+                ("External".into(), "USB camera".into()),
+                ("Built-in".into(), "FaceTime HD Camera".into()),
+            ]);
+        }
+        if let Some(reason) = self.player.as_ref().and_then(|p| p.error()) {
+            self.playback_error = Some(reason);
+            self.stop_player();
+        }
+        if self.player.as_ref().is_some_and(|p| p.fullscreen) {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(C::BLACK).inner_margin(6))
+                .show(ctx, |ui| self.show_player(ui));
+            return;
         }
         let on = self.data.status.is_object();
         egui::TopBottomPanel::bottom("status")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(14))
-            .show(ctx, |ui| {
-                let err = self.data.status["capture_error"].as_str();
-                egui::ScrollArea::vertical().max_height(90.).show(ui, |ui| {
-                    if let Some(e) = err {
-                        ui.colored_label(LIVE, e);
-                    }
-                    if !self.data.notice.is_empty() {
-                        ui.label(&self.data.notice);
-                    } else {
-                        hint(
-                            ui,
-                            "Experimental network    /    Publisher-local test credit",
-                        );
-                    }
-                });
-            });
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
+            )
+            .show(ctx, |ui| self.relay_bar(ui));
         egui::SidePanel::left("navigation")
             .resizable(false)
             .exact_width(200.)
@@ -816,83 +662,142 @@ impl eframe::App for App {
                     ui.label(Text::new("PeerTubeVR").size(20.).strong());
                 });
                 ui.add_space(20.);
-                ui.add_enabled_ui(on, |ui| {
-                    for (i, label) in ["Watch", "Broadcast", "Relay", "Network"]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let active = self.tab == i;
-                        if ui
-                            .add_sized(
-                                [160., 38.],
-                                egui::Button::new(Text::new(label).color(if active {
-                                    MINT
-                                } else {
-                                    LIGHT
-                                }))
-                                .fill(if active {
-                                    C::from_rgb(33, 62, 65)
-                                } else {
-                                    PANEL
-                                }),
-                            )
-                            .clicked()
+                for (i, label) in ["Watch", "Broadcast", "Network"].into_iter().enumerate() {
+                    let active = self.tab == i;
+                    let button = egui::Button::new(Text::new(label).color(if active {
+                        MINT
+                    } else {
+                        LIGHT
+                    }))
+                    .min_size(vec2(160., 38.))
+                    .fill(if active {
+                        C::from_rgb(33, 62, 65)
+                    } else {
+                        PANEL
+                    });
+                    if ui.add_enabled(on || i != 1, button).clicked() {
+                        self.tab = i;
+                        if i == 1 && !self.broadcast_visited && self.data.status["capture"] != true
                         {
-                            self.tab = i;
+                            self.broadcast_visited = true;
+                            self.camera_preset();
+                            self.scan_cameras();
                         }
                     }
-                });
+                }
                 ui.add_space(24.);
                 ui.separator();
-                ui.colored_label(
-                    if on { MINT } else { MUTED },
-                    if on { "Node online" } else { "Node offline" },
-                );
+                if self.tab != 2 {
+                    network::summary(ui, &self.data.status, self.booting);
+                }
                 if on {
-                    let n = self.data.status["peers"].as_array().map_or(0, Vec::len);
-                    hint(
-                        ui,
-                        &if n == 1 {
-                            "1 peer connected".into()
-                        } else {
-                            format!("{n} peers connected")
-                        },
-                    );
-                    hint(
-                        ui,
-                        if self.data.status["relay"] == true {
-                            "Relay enabled"
-                        } else {
-                            "Relay paused"
-                        },
-                    );
                     if self.data.status["capture"] == true && action(ui, "Stop broadcast", LIVE) {
-                        self.command(&["stream", "stop"]);
+                        self.stop_broadcast();
                     }
                     if self.data.status["viewing"].is_string()
+                        && (self.tab != 0 || self.player.is_none())
                         && ui.button("Stop watching").clicked()
                     {
-                        self.command(&["close"]);
+                        self.stop_player();
                     }
                 }
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(INK).inner_margin(28))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if !on {
-                        self.start(ui);
-                    } else {
-                        match self.tab {
-                            0 => self.discover(ui),
-                            1 => self.broadcast(ui),
-                            2 => self.relay(ui),
-                            _ => self.network(ui),
-                        }
-                    }
+                if self.tab == 0 && self.player.is_some() {
+                    self.show_player(ui);
+                    return;
+                }
+                if self.tab == 0 && self.opening {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        hint(ui, "Joining broadcast…");
+                    });
+                    return;
+                }
+                if self.tab == 0 || (!on && self.tab != 2) {
+                    self.discover(ui);
+                    return;
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                    1 => self.broadcast(ui),
+                    _ => self.network(ui),
                 });
             });
         #[cfg(feature = "ui-test")]
-        self.smoke.frame(ctx, &self.data, &self.tx, &mut self.tab);
+        self.smoke.frame(
+            ctx,
+            &self.data,
+            &self.tx,
+            (&mut self.tab, &mut self.relay_open, &mut self.network),
+            self.player.as_ref(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cameras_never_inherit_a_file_or_test_format() {
+        for previous in 0..4 {
+            let mut args = Vec::new();
+            add_format_args(&mut args, 1, previous);
+            assert_eq!(args, ["--projection=auto"]);
+        }
+        let mut args = Vec::new();
+        add_format_args(&mut args, 0, 2);
+        assert_eq!(args, ["--projection=180", "--layout=sbs-lr"]);
+        assert_eq!(
+            broadcast_format(
+                &serde_json::json!({"broadcast_projection":180,"broadcast_layout":"sbs-lr"})
+            ),
+            Some("180° stereo video")
+        );
+    }
+
+    #[test]
+    fn selects_builtin_by_name_and_keeps_an_explicit_choice() {
+        let cameras = vec![
+            ("phone".into(), "Phone Camera".into()),
+            ("desk".into(), "Phone Desk View Camera".into()),
+            ("mac".into(), "FaceTime HD Camera".into()),
+        ];
+        assert_eq!(mac_camera_selection(&cameras, ""), "mac");
+        assert_eq!(mac_camera_selection(&cameras, "phone"), "phone");
+        assert!(mac_camera_selection(&cameras, "removed").is_empty());
+        assert!(mac_camera_selection(&cameras[..2], "").is_empty());
+        assert!(mac_camera_selection(&[], "").is_empty());
+    }
+
+    #[test]
+    fn ambiguous_camera_names_require_a_choice() {
+        let cameras = vec![
+            ("a".into(), "FaceTime HD Camera".into()),
+            ("b".into(), "FaceTime HD Camera (Built-in)".into()),
+        ];
+        assert!(mac_camera_selection(&cameras, "").is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "lists local Mac cameras with the release CLI, requires a built-in camera"]
+    fn detects_mac_camera_through_desktop_worker() {
+        let profile = tempfile::tempdir().unwrap();
+        let (tx, rx, worker) = bridge::connect(Default::default(), Some(profile.path().to_owned()));
+        tx.send(Task::ScanCameras).unwrap();
+        let data = rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        tx.send(Task::Exit).unwrap();
+        worker.join().unwrap();
+        let cameras = data.camera_scan.unwrap();
+        let selected = mac_camera_selection(&cameras, "");
+        assert!(!selected.is_empty(), "{}", data.notice);
+        assert!(!selected.contains(':'));
+        assert!(
+            !data.status.is_object(),
+            "Camera discovery must not start a node"
+        );
     }
 }
