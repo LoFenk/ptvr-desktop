@@ -1,4 +1,4 @@
-# PeerTubeVR desktop
+# Pepper Tube VR desktop
 
 One native Rust and egui application serves macOS, Windows and Linux. The local node handles networking, identity, capture and credit limits. The Watch tab plays live video inside the app. The command bridge runs on a worker thread. The window never handles raw camera frames or wallet secret keys.
 

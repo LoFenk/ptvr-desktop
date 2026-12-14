@@ -212,7 +212,7 @@ pub(super) fn run(playlist: &str, shared: &Arc<Shared>) -> Result<()> {
         }
         let mut child = cmd
             .spawn()
-            .map_err(|_| "Install FFmpeg and restart PeerTubeVR to watch video.")?;
+            .map_err(|_| "Install FFmpeg and restart Pepper Tube VR to watch video.")?;
         let pipes = (
             child.stdin.take().unwrap(),
             child.stdout.take().unwrap(),

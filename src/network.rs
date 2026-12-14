@@ -1,5 +1,5 @@
 //! Keep network identifiers out of the main view. The speed check targets a
-//! connected PeerTubeVR device and doesn't depend on a hosted service.
+//! connected Pepper Tube VR device and doesn't depend on a hosted service.
 use super::*;
 use serde_json::Value;
 
@@ -48,10 +48,11 @@ impl Connection {
 
     fn detail(&self) -> String {
         match self {
-            Self::Starting => "Starting PeerTubeVR on this computer.".into(),
+            Self::Starting => "Starting Pepper Tube VR on this computer.".into(),
             Self::Offline => "Reconnect to watch, broadcast or relay video.".into(),
             Self::Searching => {
-                "Open PeerTubeVR on another device on the same Wi-Fi or Ethernet network.".into()
+                "Open Pepper Tube VR on another device on the same Wi-Fi or Ethernet network."
+                    .into()
             }
             Self::Connected { internet: 0, .. } => {
                 "On your local network. Watching local broadcasts is free.".into()

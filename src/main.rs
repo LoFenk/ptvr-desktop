@@ -22,7 +22,7 @@ const LIVE: C = C::from_rgb(255, 144, 130);
 
 fn main() -> eframe::Result {
     eframe::run_native(
-        "PeerTubeVR",
+        "Pepper Tube VR",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([970., 680.])
@@ -659,7 +659,7 @@ impl eframe::App for App {
                     for dx in [-5., 5.] {
                         p.circle_stroke(c + vec2(dx, 0.), 9., egui::Stroke::new(2_f32, MINT));
                     }
-                    ui.label(Text::new("PeerTubeVR").size(20.).strong());
+                    ui.label(Text::new("Pepper Tube VR").size(17.).strong());
                 });
                 ui.add_space(20.);
                 for (i, label) in ["Watch", "Broadcast", "Network"].into_iter().enumerate() {
